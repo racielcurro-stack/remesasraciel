@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Registrar mi envío</title>
+<style>
+:root{--fondo:#eef4f3;--hoja:#fff;--tinta:#12302e;--suave:#4f6b68;--linea:#b9cfcc;--accion:#0b6e63;--sobre:#fff;--alerta:#a82f1d}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--fondo:#0e1c1b;--hoja:#162927;--tinta:#e7f2f0;--suave:#a5bfbc;--linea:#35524f;--accion:#5fd0bd;--sobre:#072522;--alerta:#ff9c8a}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--fondo);color:var(--tinta);font:17px/1.45 system-ui,sans-serif;padding:20px 14px 40px}
+main{max-width:460px;margin:auto}
+h1{font-size:1.7rem;margin:0 0 4px}
+p{margin:0 0 16px;color:var(--suave)}
+label{display:block;margin-bottom:14px}
+input{display:block;width:100%;margin-top:5px;padding:12px;font:inherit;color:var(--tinta);background:var(--hoja);border:1px solid var(--linea);border-radius:8px}
+input:focus-visible,button:focus-visible{outline:3px solid var(--accion);outline-offset:2px}
+#vista{display:none;max-width:100%;max-height:260px;border-radius:8px;margin-bottom:14px}
+#monto{font-size:2rem;font-weight:700;color:var(--tinta);margin:0 0 12px}
+#opciones button{margin-bottom:8px;background:var(--hoja);color:var(--tinta);border:1px solid var(--accion)}
+button{width:100%;padding:15px;font:inherit;font-weight:700;background:var(--accion);color:var(--sobre);border:0;border-radius:8px;cursor:pointer;margin-bottom:10px}
+button:disabled{opacity:.4}
+#directo{background:transparent;color:var(--accion);border:2px solid var(--accion)}
+.error{color:var(--alerta)!important}
+#aviso{margin-top:8px;font-weight:700}
+#manual{width:100%;font:inherit;color:var(--tinta);background:var(--hoja)}
+#compartir{color:var(--accion)}
+select{display:block;width:100%;margin-top:5px;padding:12px;font:inherit;color:var(--tinta);background:var(--hoja);border:1px solid var(--linea);border-radius:8px}
+h2{font-size:1.1rem;border-bottom:2px solid var(--linea);padding-bottom:6px}
+#total{font-size:1.3rem;font-weight:700;color:var(--tinta)}
+#info{white-space:pre-line;font-size:.9rem;margin-top:24px}
+</style>
+</head>
+<body>
+<main>
+<h1>Registrar mi envío</h1>
+<p>Envíe el dinero por Zelle y suba aquí la captura donde se vea el monto.</p>
+<label>Nombre y apellido, tal como aparece en su Zelle<input id="nombre" autocomplete="name"></label>
+<label>Captura de pantalla del envío<input id="foto" type="file" accept="image/*"></label>
+<img id="vista" alt="Su captura">
+<p id="estado" role="status"></p>
+<p id="monto"></p>
+<div id="opciones"></div>
+<p id="total"></p>
+<h2>Entrega en Cuba</h2>
+<label>¿Cómo se entrega?<select id="modo"><option value="domicilio">A domicilio</option><option value="casa">Recogida en mi casa</option></select></label>
+<label id="cajaDir">Dirección de entrega<input id="dir"></label>
+<label>Teléfono de quien recibe (8 dígitos)<input id="tel" type="tel" inputmode="numeric"></label>
+<p id="horario"></p>
+<button id="pedido">Copiar datos del pedido</button>
+<button id="enviar">Enviar captura</button>
+<p id="aviso" role="status"></p>
+<textarea id="manual" rows="7" readonly hidden></textarea>
+<p id="info"></p>
+</main>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/5.1.1/tesseract.min.js"></script>
+<script>window.CONFIG = {"tarifas":[[20,920],[50,930],[100,950],[300,951],[500,952],[1000,955]],"entrega":"9:00 am a 4:00 pm","recogida":"Después de esa hora puede recoger en mi casa hasta las 6 pm","direccion":"Al lado de la imprenta, la casa amarilla de dos pisos frente a los biplantas, Calle A #65 entre 7ma y 8va","alternativos":"+52 962 260 4002, +53 5268 9324","cuentas":"SADIER NEC LLC"};</script>
+<script id="app">
+const NUMERO = "5353932547";
+
+/* ---------- Tarifas y pedido ---------- */
+function tasaPara(usd, tarifas){
+  let t = 0;
+  tarifas.forEach(([desde, tasa]) => { if (usd >= desde) t = tasa; });
+  return t;
+}
+const miles = n => Math.round(n).toLocaleString("en-US");
+function armarPedido(usd, tasa, modo, dir, tel){
+  return ["Entrega ✅✅✅", "", usd + "x" + tasa, "=" + miles(usd * tasa) + " CUP",
+    modo === "casa" ? "*Recogida en mi casa* 🏠" : "*Domicilio:* " + dir,
+    "*Teléfono:* +53" + tel].join("\n");
+}
+const telefono = t => { const d = t.replace(/\D/g, ""); return d.length === 10 && d.startsWith("53") ? d.slice(2) : d; };
+
+/* ---------- Buscar el monto en el texto leído ---------- */
+const NUM = "(\\d{1,3}(?:[.,]\\d{3})+(?:[.,]\\d{1,2})?|\\d+(?:[.,]\\d{1,2})?)";
+const MALAS = /balance|saldo|disponible|available|limit|l[ií]mite|\bfee\b|comisi[oó]n|remaining|restante/i;
+const CLAVE = /amount|monto|cantidad|importe|total|sent|send|enviad|enviaste|envi[oó]|paid|payment|pago|transfer/i;
+
+function aNumero(s){
+  const dec = s.match(/[.,](\d{1,2})$/);
+  const ent = (dec ? s.slice(0, dec.index) : s).replace(/[.,]/g, "");
+  return Number(ent + (dec ? "." + dec[1] : ""));
+}
+const ENVIO = /usted pag|usted envi|enviaste|pago enviado|you paid|you(['’]ve)? sent|payment sent|sent to|enviado a/i;
+const INTERNA = /savings|checking|ahorros?\b|cuenta de cheques/i;
+const plano = s => s.toUpperCase().replace(/[^A-Z0-9]/g, "");
+
+/* lineas: [{text, bbox}] | circulo: caja roja o null | cuentas: nombres que reciben por Zelle */
+function elegirMontos(lecturas, cuentas){
+  const total = new Map();
+  lecturas.forEach(({ lineas, circulo }) => {
+    const ls = lineas.filter(l => l.text.trim());
+    const textos = ls.map(l => l.text.trim());
+    const hay = textos.map((t, i) => [...buscarMontos((textos[i-1] || "") + "\n" + t, 1).keys()]);
+    const pase = new Map();
+    textos.forEach((t, i) => hay[i].forEach(v => {
+      const cerca = [t];
+      for (let j = i + 1; j <= i + 2 && j < ls.length && !hay[j].length; j++) cerca.push(textos[j]);
+      const arriba = i > 0 && !hay[i-1].length ? textos[i-1] : "";
+      const fila = plano(arriba + " " + t);
+      const b = ls[i].bbox;
+      const dentro = !!(circulo && b && (b.y0 + b.y1) / 2 > circulo.y0 && (b.y0 + b.y1) / 2 < circulo.y1);
+      let p = buscarMontos((textos[i-1] || "") + "\n" + t, 1).get(v);
+      if (cerca.some(x => ENVIO.test(x))) p += 10;
+      if (INTERNA.test(arriba + " " + t)) p -= 8;
+      if (cuentas.some(c => plano(c) && fila.includes(plano(c)))) p += 10;
+      const previo = pase.get(v);
+      pase.set(v, { p: Math.max(p, previo ? previo.p : -99), dentro: dentro || !!previo?.dentro });
+    }));
+    pase.forEach((d, v) => {
+      const t = total.get(v) || { v, p: 0, dentro: false };
+      t.p += d.p; t.dentro = t.dentro || d.dentro;
+      total.set(v, t);
+    });
+  });
+  const orden = [...total.values()].sort((a, b) => b.p - a.p);
+  const marcados = orden.filter(o => o.dentro);
+  if (marcados.length === 1) return [marcados[0].v];
+  if (orden.length > 1 && orden[0].p - orden[1].p >= 8) return [orden[0].v];
+  return orden.map(o => o.v);
+}
+
+/* Busca un trazo rojo grande y hueco (un círculo hecho a mano) y lo borra para leer mejor */
+function buscarCirculo(a, W, H){
+  const rojo = new Uint8Array(W * H), visto = new Uint8Array(W * H);
+  for (let i = 0; i < W * H; i++) rojo[i] = a[4*i] > 170 && a[4*i+1] < 110 && a[4*i+2] < 110 ? 1 : 0;
+  let mejor = null;
+  for (let s = 0; s < W * H; s++) {
+    if (!rojo[s] || visto[s]) continue;
+    const pila = [s], pts = []; visto[s] = 1;
+    let x0 = W, x1 = 0, y0 = H, y1 = 0;
+    while (pila.length) {
+      const p = pila.pop(), x = p % W, y = (p - x) / W;
+      pts.push(p);
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+      for (const q of [x > 0 ? p-1 : -1, x < W-1 ? p+1 : -1, p-W, p+W])
+        if (q >= 0 && q < W*H && rojo[q] && !visto[q]) { visto[q] = 1; pila.push(q); }
+    }
+    const w = x1 - x0, h = y1 - y0;
+    if (w > W * .25 && h > W * .05 && pts.length / (w * h) < .4 && (!mejor || w * h > mejor.area))
+      mejor = { x0, x1, y0, y1, area: w * h, pts };
+  }
+  return mejor;
+}
+
+function buscarMontos(texto, soloUltima){
+  const puntos = new Map();
+  const lineas = texto.split("\n").map(l => l.trim()).filter((l, i) => l || soloUltima);
+  lineas.forEach((linea, i) => {
+    if (soloUltima && i !== lineas.length - 1) return;
+    const antes = lineas[i-1] || "";
+    const sola = !/[a-z]{3,}/i.test(linea.replace(/usd/ig, ""));
+    if (MALAS.test(linea) || (sola && MALAS.test(antes))) return;
+    const l = linea.replace(/(\d)\s*([.,])\s+(\d{2})\b/g, "$1$2$3");
+    const clave = CLAVE.test(l) || (sola && CLAVE.test(antes));
+    const vistos = new Map();
+    const probar = (re, base) => {
+      for (const m of l.matchAll(re)) {
+        const v = aNumero(m[1]);
+        if (!(v > 0 && v < 100000)) continue;
+        const p = base + (clave ? 3 : 0) + (/[.,]\d{2}$/.test(m[1]) ? 1 : 0);
+        if (p > (vistos.get(v) || 0)) vistos.set(v, p);
+      }
+    };
+    probar(new RegExp("(?:\\$|(?<![a-z0-9])S(?=\\d))\\s?" + NUM, "gi"), 4);
+    probar(new RegExp(NUM + "\\s?(?:USD|US\\$|d[oó]lares|dollars|\\$)", "gi"), 4);
+    probar(new RegExp("(?:USD|amount|monto|cantidad|importe)\\s*:?\\s*\\$?\\s?" + NUM, "gi"), 4);
+    probar(new RegExp("^" + NUM.replace("?:[.,]\\d{1,2})?|", "?:[.,]\\d{1,2})|") + "$", "g"), 0);
+    if (sola) probar(/^(\d+[.,]\d{2})$/g, 1);
+    vistos.forEach((p, v) => puntos.set(v, (puntos.get(v) || 0) + p));
+  });
+  return puntos;
+}
+
+/* ---------- Preparar y leer la imagen ---------- */
+async function preparar(archivo, contraste){
+  const img = await createImageBitmap(archivo);
+  const k = Math.min(3, 1600 / img.width, 4000 / img.height);
+  const c = document.createElement("canvas");
+  c.width = img.width * k; c.height = img.height * k;
+  const x = c.getContext("2d");
+  x.drawImage(img, 0, 0, c.width, c.height);
+  const d = x.getImageData(0, 0, c.width, c.height), a = d.data;
+  const circulo = buscarCirculo(a, c.width, c.height);
+  if (circulo) circulo.pts.forEach(p => { a[4*p] = a[4*p+1] = a[4*p+2] = 255; });
+  let suma = 0;
+  for (let i = 0; i < a.length; i += 4) {
+    a[i] = a[i+1] = a[i+2] = .3*a[i] + .59*a[i+1] + .11*a[i+2];
+    suma += a[i];
+  }
+  const oscuro = suma / (a.length / 4) < 120;
+  for (let i = 0; i < a.length; i += 4) {
+    let g = oscuro ? 255 - a[i] : a[i];
+    if (contraste) g = g > 170 ? 255 : 0;
+    a[i] = a[i+1] = a[i+2] = g;
+  }
+  x.putImageData(d, 0, 0);
+  return { lienzo: c, circulo };
+}
+
+/* ---------- Pantalla ---------- */
+if (typeof document !== "undefined") {
+  const $ = id => document.getElementById(id);
+  let monto = 0, turno = 0, lector;
+
+  const estado = (t, error) => { $("estado").textContent = t; $("estado").className = error ? "error" : ""; };
+  const nombre = () => $("nombre").value.trim().replace(/\s+/g, " ");
+  const escrito = v => Number.isInteger(v) ? String(v) : v.toFixed(2);
+  const C = window.CONFIG;
+  if (C) {
+    $("horario").textContent = "Entrega a domicilio de " + C.entrega + ". " + C.recogida + ".";
+    $("info").textContent = "📍 " + C.direccion + "\nOtros números: " + C.alternativos;
+  } else estado("No se cargaron las tarifas. Recargue la página.", true);
+
+  function revisar(){
+    const casa = $("modo").value === "casa";
+    $("cajaDir").style.display = casa ? "none" : "block";
+    const tasa = C && monto ? tasaPara(monto, C.tarifas) : 0;
+    $("total").textContent = tasa ? "Su familiar recibe " + miles(monto * tasa) + " CUP (tasa " + tasa + ")"
+      : C && monto ? "El envío mínimo es de " + C.tarifas[0][0] + " USD." : "";
+    const foto = tasa > 0 && nombre().split(" ").length >= 2;
+  }
+  function fijar(v){
+    monto = v;
+    $("monto").textContent = v ? escrito(v) + " USD" : "";
+    revisar();
+  }
+  $("nombre").oninput = $("tel").oninput = $("dir").oninput = $("modo").onchange = revisar;
+  revisar();
+
+  $("foto").onchange = async () => {
+    const archivo = $("foto").files[0], mio = ++turno;
+    fijar(0); $("opciones").textContent = ""; $("aviso").textContent = "";
+    $("vista").style.display = archivo ? "block" : "none";
+    if (!archivo) return estado("");
+    $("vista").src = URL.createObjectURL(archivo);
+    estado("Leyendo la captura, espere unos segundos...");
+    try {
+      lector = lector || Tesseract.createWorker("eng");
+      const w = await lector;
+      const lecturas = [];
+      for (const contraste of [false, true]) {
+        const { lienzo, circulo } = await preparar(archivo, contraste);
+        const { data } = await w.recognize(lienzo);
+        lecturas.push({ circulo, lineas: data.lines || data.text.split("\n").map(text => ({ text })) });
+      }
+      if (mio !== turno) return;
+      const orden = elegirMontos(lecturas, (C?.cuentas || "").split(",").map(s => s.trim()).filter(Boolean));
+      if (!orden.length) return estado("No se ve el monto. Suba otra captura donde se vea la cantidad enviada.", true);
+      if (orden.length === 1) { fijar(orden[0]); return estado("Revise que este sea el monto. Si no lo es, suba otra captura."); }
+      estado("Toque el monto que usted envió. Si no aparece, suba otra captura.");
+      orden.slice(0, 3).forEach(v => {
+        const b = document.createElement("button");
+        b.textContent = escrito(v) + " USD";
+        b.onclick = () => fijar(v);
+        $("opciones").append(b);
+      });
+    } catch (e) {
+      lector = null;
+      if (mio === turno) estado("No se pudo leer la imagen. Revise su internet y súbala otra vez.", true);
+    }
+  };
+
+  const texto = () => nombre() + ", " + escrito(monto) + " USD";
+  const abrirChat = () => location.href = "https://wa.me/" + NUMERO + "?text=" + encodeURIComponent(texto());
+
+  async function copiar(t){
+    try { await navigator.clipboard.writeText(t); return true; }
+    catch (e) {
+      const z = document.createElement("textarea");
+      z.value = t; document.body.append(z); z.select();
+      const ok = document.execCommand("copy"); z.remove(); return ok;
+    }
+  }
+  function falta(entrega){
+    const f = [];
+    if (!C) f.push("recargar la página (no cargaron las tarifas)");
+    if (nombre().split(" ").length < 2) f.push("nombre y apellido");
+    if (!monto) f.push("una captura donde se lea el monto");
+    else if (C && !tasaPara(monto, C.tarifas)) f.push("un monto mínimo de " + C.tarifas[0][0] + " USD");
+    if (entrega) {
+      if ($("modo").value !== "casa" && !$("dir").value.trim()) f.push("la dirección");
+      if (telefono($("tel").value).length !== 8) f.push("el teléfono de 8 dígitos");
+    }
+    $("aviso").textContent = f.length ? "Falta: " + f.join(", ") + "." : "";
+    return f.length > 0;
+  }
+  $("pedido").onclick = async () => {
+    if (falta(true)) return;
+    const t = armarPedido(monto, tasaPara(monto, C.tarifas), $("modo").value, $("dir").value.trim(), telefono($("tel").value));
+    $("manual").value = t;
+    const copiado = await copiar(t);
+    $("manual").hidden = copiado;
+    $("aviso").textContent = copiado ? "Pedido copiado. Pulse Enviar captura y péguelo en el chat." : "No se pudo copiar solo. Mantenga el dedo sobre el texto de abajo y cópielo.";
+  };
+  $("enviar").onclick = async () => {
+    if (falta(false)) return;
+    const foto = $("foto").files[0];
+    if (!navigator.canShare?.({ files: [foto] })) {
+      $("aviso").textContent = "En el chat, adjunte la captura con el botón de adjuntar.";
+      return abrirChat();
+    }
+    $("aviso").textContent = "Elija WhatsApp y el chat +53 5393 2547.";
+    try { await navigator.share({ files: [foto], text: texto() }); }
+    catch (e) {
+      if (e.name === "AbortError") return void ($("aviso").textContent = "No se envió. Toque el botón otra vez.");
+      $("aviso").textContent = "Adjunte la captura en el chat.";
+      abrirChat();
+    }
+  };
+}
+</script>
+</body>
+</html>
